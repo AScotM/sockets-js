@@ -2,12 +2,14 @@
 
 "use strict";
 
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const process = require("process");
 
-const VERSION = "4.0.0";
+const VERSION = "4.1.0";
 
 class ToolConfig {
     constructor(options = {}) {
@@ -42,6 +44,13 @@ class ToolConfig {
         this.interval = 2;
         this.count = 0;
         this.csvOutput = false;
+        this.dashboard = false;
+        this.ndjson = false;
+        this.pressure = false;
+        this.namespacePid = null;
+        this.snapshot = null;
+        this.diff = null;
+        this.selfTest = false;
         this.thresholdTcp = null;
         this.thresholdEstablished = null;
         this.thresholdTimewait = null;
@@ -261,6 +270,8 @@ class Metadata {
             hostname: this.hostname,
             generated_at: this.generated_at,
             pid: this.pid,
+            network_namespace: this.network_namespace ?? null,
+            boot_id: this.boot_id ?? null,
             platform: this.platform,
             node_version: this.node_version
         };
@@ -411,7 +422,7 @@ class SocketStatsReport {
                     "memory"
                 )
             ) {
-                totalMemoryUnits += fields.memory;
+                if (["tcp", "udp"].includes(protocol.name.toLowerCase())) totalMemoryUnits += fields.memory;
             }
 
             if (
@@ -429,6 +440,7 @@ class SocketStatsReport {
             populated_protocol_count: populatedProtocolCount,
             total_protocol_fields: totalProtocolFields,
             total_memory_units: totalMemoryUnits,
+            memory_unit: "TCP/UDP pages only",
             total_in_use: totalInUse
         };
     }
@@ -609,7 +621,7 @@ class TerminalFormatter {
             `${c.accent}Total in use:${c.reset} ${data.summary.total_in_use}`
         );
         lines.push(
-            `${c.accent}Memory units:${c.reset} ${data.summary.total_memory_units}`
+            `${c.accent}TCP/UDP pages:${c.reset} ${data.summary.total_memory_units}`
         );
         lines.push("");
 
@@ -748,6 +760,31 @@ class TerminalFormatter {
     }
 }
 
+// Bound actual bytes read, including procfs files whose stat size is zero.
+function readBounded(file, limit) {
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+        if (!fs.fstatSync(fd).isFile()) throw new Error("Not a regular file");
+        const chunks = [];
+        let total = 0;
+        while (true) {
+            const buffer = Buffer.alloc(Math.min(65536, limit - total + 1));
+            const count = fs.readSync(fd, buffer, 0, buffer.length, null);
+            if (!count) break;
+            total += count;
+            if (total > limit) throw new Error("Source exceeded byte limit");
+            chunks.push(buffer.subarray(0, count));
+        }
+        return Buffer.concat(chunks).toString("utf8");
+    } finally { fs.closeSync(fd); }
+}
+
+function exactCounter(raw) {
+    const value = BigInt(raw);
+    return value <= BigInt(Number.MAX_SAFE_INTEGER) && value >= BigInt(Number.MIN_SAFE_INTEGER)
+        ? Number(value) : value.toString();
+}
+
 class SafeFileReader {
     constructor(config, logger) {
         this.config = config;
@@ -852,10 +889,7 @@ class SafeFileReader {
             this.statChecked(filePath);
 
         const content =
-            fs.readFileSync(
-                resolved,
-                "utf8"
-            );
+            readBounded(resolved, this.config.maxFileSize);
 
         const lines =
             content.split(/\r?\n/);
@@ -871,7 +905,7 @@ class SafeFileReader {
 
         for (const line of lines) {
             if (
-                line.length >
+                Buffer.byteLength(line) >
                 this.config.maxLineSize
             ) {
                 throw new Error(
@@ -938,10 +972,7 @@ class ConfigFileReader {
         }
 
         const content =
-            fs.readFileSync(
-                resolved,
-                "utf8"
-            );
+            readBounded(resolved, this.config.maxFileSize);
 
         const lines =
             content.split(/\r?\n/);
@@ -957,7 +988,7 @@ class ConfigFileReader {
 
         for (const line of lines) {
             if (
-                line.length >
+                Buffer.byteLength(line) >
                 this.config.maxLineSize
             ) {
                 throw new Error(
@@ -1076,6 +1107,13 @@ class ArgParser {
             const arg = this.argv[this.index];
 
             switch (arg) {
+                case "--dashboard": this.updates.dashboard = true; break;
+                case "--pressure": this.updates.pressure = true; break;
+                case "--ndjson": this.updates.ndjson = true; break;
+                case "--namespace-pid": this.updates.namespacePid = Number(this.nextValue(arg)); break;
+                case "--snapshot": this.updates.snapshot = this.nextValue(arg); break;
+                case "--diff": this.updates.diff = this.nextValue(arg); break;
+                case "--self-test": this.updates.selfTest = true; break;
                 case "--json":
                     this.updates.jsonOutput = true;
                     break;
@@ -1517,7 +1555,8 @@ class AdvancedSocketInspector {
     constructor(config, logger) {
         this.config = config;
         this.logger = logger;
-        this.procRoot = path.dirname(path.dirname(this.config.sockstatPath));
+        this.procRoot = this.config.namespacePid ? "/proc" : path.dirname(path.dirname(this.config.sockstatPath));
+        this.netRoot = path.dirname(this.config.sockstatPath);
         this.stateNames = {
             "01": "ESTABLISHED",
             "02": "SYN_SENT",
@@ -1536,20 +1575,15 @@ class AdvancedSocketInspector {
     }
 
     source(name) {
-        return path.join(this.procRoot, "net", name);
+        const configured = {unix: "unixPath", snmp: "snmpPath", snmp6: "snmp6Path", netstat: "netstatPath"};
+        return configured[name] ? this.config[configured[name]] : path.join(this.netRoot, name);
     }
 
     read(name, report) {
         const file = this.source(name);
         try {
-            const stat = fs.statSync(file);
-            if (!stat.isFile() || stat.size > this.config.maxFileSize) {
-                throw new Error("Source is not a readable file within size limits");
-            }
-            const text = fs.readFileSync(file, "utf8");
-            if (Buffer.byteLength(text) > this.config.maxFileSize) {
-                throw new Error("Source exceeded read limit");
-            }
+            const {lines} = new SafeFileReader(this.config, this.logger).readLines(file);
+            const text = lines.join("\n");
             report.addReadSource(file, "ok");
             return text;
         } catch (err) {
@@ -1597,7 +1631,7 @@ class AdvancedSocketInspector {
         let entries = 0;
         for (const raw of text.split(/\r?\n/).slice(1)) {
             const fields = raw.trim().split(/\s+/);
-            if (fields.length < 7 || !/^\d+:$/.test(fields[0])) {
+            if (fields.length < 7 || !/^[0-9a-f]+:$/i.test(fields[0])) {
                 continue;
             }
             entries += 1;
@@ -1626,10 +1660,7 @@ class AdvancedSocketInspector {
                 if (!/^-?\d+$/.test(raw)) {
                     continue;
                 }
-                const value = Number(raw);
-                if (Number.isSafeInteger(value)) {
-                    result[keys[j]] = value;
-                }
+                result[keys[j]] = exactCounter(raw);
             }
             report.counters[section] = result;
             i += 1;
@@ -1646,10 +1677,7 @@ class AdvancedSocketInspector {
             if (!match) {
                 continue;
             }
-            const value = Number(fields[1]);
-            if (!Number.isSafeInteger(value)) {
-                continue;
-            }
+            const value = exactCounter(fields[1]);
             if (!report.counters[match[1]]) {
                 report.counters[match[1]] = {};
             }
@@ -1659,6 +1687,7 @@ class AdvancedSocketInspector {
 
     inspectProcesses(report) {
         const result = [];
+        let inaccessible = 0;
         let pids;
         try {
             pids = fs.readdirSync(this.procRoot).filter(x => /^\d+$/.test(x));
@@ -1668,10 +1697,15 @@ class AdvancedSocketInspector {
         }
         for (const pid of pids) {
             const dir = path.join(this.procRoot, pid, "fd");
+            if (report.metadata.network_namespace) {
+                try { if (fs.readlinkSync(path.join(this.procRoot, pid, "ns/net")) !== report.metadata.network_namespace) continue; }
+                catch (_) { inaccessible++; continue; }
+            }
             let descriptors;
             try {
                 descriptors = fs.readdirSync(dir);
             } catch (_) {
+                inaccessible++;
                 continue;
             }
             const owned = new Set();
@@ -1698,6 +1732,9 @@ class AdvancedSocketInspector {
         }
         result.sort((a, b) => b.sockets - a.sockets || a.pid - b.pid);
         report.processes = result.slice(0, this.config.processLimit);
+        report.auxiliary.processes_matched = result.length;
+        report.auxiliary.processes_inaccessible = inaccessible;
+        if (inaccessible) report.addNote("Process visibility is partial; inaccessible or exited processes were skipped.");
     }
 
     inspect(report) {
@@ -1766,14 +1803,16 @@ class SampleAnalyzer {
         const now = process.hrtime.bigint();
         const rates = {};
         let elapsed = null;
-        if (this.previous) {
+        if (this.previous && this.previous.namespace === report.metadata.network_namespace && this.previous.boot === report.metadata.boot_id) {
             elapsed = Number(now - this.previous.time) / 1e9;
             if (elapsed > 0) {
                 for (const [section, key] of this.counterNames) {
                     const a = report.counters[section]?.[key];
                     const b = this.previous.counters[section]?.[key];
-                    if (Number.isSafeInteger(a) && Number.isSafeInteger(b) && a >= b) {
-                        rates[`${section}.${key}`] = Number(((a - b) / elapsed).toFixed(3));
+                    if (a !== undefined && b !== undefined) {
+                        const delta = BigInt(a) - BigInt(b);
+                        if (delta >= 0n) rates[`${section}.${key}`] = Number((Number(delta) / elapsed).toFixed(3));
+                        else report.addNote(`Counter reset: ${section}.${key}`);
                     }
                 }
             }
@@ -1782,11 +1821,11 @@ class SampleAnalyzer {
             elapsed_seconds: elapsed === null ? null : Number(elapsed.toFixed(6)),
             rates_per_second: rates
         };
-        this.previous = {time: now, counters: JSON.parse(JSON.stringify(report.counters))};
+        this.previous = {time: now, namespace: report.metadata.network_namespace, boot: report.metadata.boot_id, counters: JSON.parse(JSON.stringify(report.counters))};
         const checks = [
             ["tcp_in_use", report.tryGetProtocol("tcp")?.get("in_use"), this.config.thresholdTcp],
-            ["tcp_established", report.tcp_states.ESTABLISHED || 0, this.config.thresholdEstablished],
-            ["tcp_time_wait", report.tcp_states.TIME_WAIT || 0, this.config.thresholdTimewait],
+            ["tcp_established", report.auxiliary.tcp_entries !== undefined && report.auxiliary.tcp6_entries !== undefined ? (report.tcp_states.ESTABLISHED || 0) : undefined, this.config.thresholdEstablished],
+            ["tcp_time_wait", report.auxiliary.tcp_entries !== undefined && report.auxiliary.tcp6_entries !== undefined ? (report.tcp_states.TIME_WAIT || 0) : undefined, this.config.thresholdTimewait],
             ["tcp_orphan", report.tryGetProtocol("tcp")?.get("orphan"), this.config.thresholdOrphan],
             ["tcp_retransmits_per_second", rates["Tcp.RetransSegs"], this.config.thresholdRetrans]
         ];
@@ -1876,17 +1915,41 @@ class MonitoringSession {
 
     collect() {
         const report = this.tool.createEmptyReport();
+        const target = this.tool.config.namespacePid || "self";
+        try { report.metadata.network_namespace = fs.readlinkSync(`/proc/${target}/ns/net`); } catch (_) {}
+        try { report.metadata.boot_id = readBounded("/proc/sys/kernel/random/boot_id", 256).trim(); } catch (_) {}
+        if (this.tool.config.namespacePid && !report.metadata.network_namespace) throw new Error("Target network namespace unavailable");
         this.tool.readSockstat(report);
         this.tool.loadExtendedProtocolInfo(report);
         new AdvancedSocketInspector(this.tool.config, this.tool.logger).inspect(report);
         report.refreshSummary();
         this.analyzer.analyze(report);
+        report.auxiliary.memory = {
+            tcp_pages: report.tryGetProtocol("tcp")?.get("memory"),
+            udp_pages: report.tryGetProtocol("udp")?.get("memory"),
+            fragment_bytes: report.tryGetProtocol("frag")?.get("memory")
+        };
+        const rates = report.sampling.rates_per_second;
+        report.auxiliary.retransmission_ratio = rates["Tcp.OutSegs"] > 0 && rates["Tcp.RetransSegs"] !== undefined
+            ? rates["Tcp.RetransSegs"] / rates["Tcp.OutSegs"] : null;
+        if (this.tool.config.snapshot) fs.writeFileSync(this.tool.config.snapshot, JSON.stringify(report.toJSONObject(true), null, 2) + "\n", {mode: 0o600, flag: "wx"});
+        if (this.tool.config.diff) {
+            const baseline = JSON.parse(readBounded(this.tool.config.diff, this.tool.config.maxFileSize));
+            if (!baseline.metadata?.boot_id || baseline.metadata.boot_id !== report.metadata.boot_id || !baseline.metadata.network_namespace || baseline.metadata.network_namespace !== report.metadata.network_namespace) throw new Error("Snapshot boot or namespace mismatch");
+            if (!Number.isSafeInteger(baseline.sockets_used)) throw new Error("Invalid snapshot socket count");
+            report.auxiliary.snapshot_delta = {sockets_used: report.sockets_used - baseline.sockets_used};
+            for (const [key, proto] of report.protocols) {
+                if (Number.isSafeInteger(baseline[key]?.in_use)) report.auxiliary.snapshot_delta[key] = proto.get("in_use") - baseline[key].in_use;
+            }
+        }
         return report;
     }
 
     output(report) {
         let text;
-        if (this.tool.config.csvOutput) {
+        if (this.tool.config.dashboard) {
+            text = renderDashboard(report, this.tool.config);
+        } else if (this.tool.config.csvOutput) {
             text = this.csvHeaderWritten ? "" : CsvFormatter.columns().join(",") + "\n";
             text += CsvFormatter.row(report);
             this.csvHeaderWritten = true;
@@ -1917,6 +1980,9 @@ class MonitoringSession {
                     extra.push(`  ${key}: ${value}`);
                 }
             }
+            if (report.auxiliary.snapshot_delta) {
+                extra.push("Snapshot delta: " + JSON.stringify(report.auxiliary.snapshot_delta));
+            }
             if (report.alerts.length) {
                 extra.push("Threshold alerts:");
                 for (const alert of report.alerts) {
@@ -1940,6 +2006,7 @@ class MonitoringSession {
         }
         while (!this.stopped && !this.tool.shutdownRequested) {
             const started = process.hrtime.bigint();
+            this.tool.metrics = new PerformanceMetrics(started, process.memoryUsage());
             const report = this.collect();
             this.tool.metrics.stop();
             this.output(report);
@@ -3237,6 +3304,13 @@ class SocketStatsTool {
                 `Usage: ${scriptName} [OPTIONS]`,
                 "",
                 "Options:",
+                "  --dashboard             Live terminal dashboard",
+                "  --pressure              Extended pressure indicators",
+                "  --ndjson                One JSON object per line",
+                "  --namespace-pid PID     Inspect target network namespace",
+                "  --snapshot FILE         Save a new baseline (no overwrite)",
+                "  --diff FILE             Compare socket counts with baseline",
+                "  --self-test             Run parser regression checks",
                 "  --json                  Output report as pretty JSON",
                 "  --compact-json          Output report as compact JSON",
                 "  --log-level LEVEL       Set log level (DEBUG, INFO, WARNING, ERROR)",
@@ -3278,7 +3352,23 @@ class SocketStatsTool {
 
     async execute() {
         this.loadConfigFile();
+        const c = this.config;
+        if (c.dashboard) { c.watch = true; c.pressure = true; }
+        if (c.pressure) { c.extended = true; c.tcpStates = true; }
+        if (c.thresholdEstablished !== null || c.thresholdTimewait !== null) c.tcpStates = true;
+        if (c.processes) c.tcpStates = true;
+        if (c.thresholdRetrans !== null) c.extended = true;
+        if (c.ndjson || (c.watch && c.jsonOutput)) { c.jsonOutput = true; c.compactJson = true; }
+        if (c.namespacePid !== null) {
+            if (!Number.isSafeInteger(c.namespacePid) || c.namespacePid < 1) throw new Error("Invalid namespace PID");
+            for (const key of ["sockstatPath", "sockstat6Path", "netlinkPath", "packetPath", "snmpPath", "snmp6Path", "netstatPath", "unixPath"]) {
+                c[key] = `/proc/${c.namespacePid}/net/${path.basename(c[key])}`;
+            }
+        }
+        if (c.dashboard && (c.jsonOutput || c.csvOutput || c.outputFile)) throw new Error("Dashboard requires terminal output");
+        if ((c.snapshot || c.diff) && c.watch) throw new Error("Snapshot and diff require a single sample");
         this.validateConfig();
+        if (c.selfTest) { runSelfTest(); return 0; }
         if (this.config.help) {
             this.showHelp();
             return 0;
@@ -3305,6 +3395,44 @@ class SocketStatsTool {
         }
     }
 
+}
+
+function renderDashboard(report, config) {
+    const color = new TerminalFormatter(config).supportsColor();
+    const heading = color ? "\x1b[1;36m" : "";
+    const reset = color ? "\x1b[0m" : "";
+    const lines = [heading + "SOCKETS // JS  |  KERNEL NETWORK TELEMETRY  v" + VERSION + reset,
+        "=".repeat(64), report.metadata.generated_at,
+        `Namespace: ${report.metadata.network_namespace || "unknown"}`,
+        `Sockets: ${report.sockets_used}  |  TCP pages: ${report.auxiliary.memory.tcp_pages ?? "n/a"}  |  UDP pages: ${report.auxiliary.memory.udp_pages ?? "n/a"}`,
+        "", "TCP CONNECTION DISTRIBUTION"];
+    const states = Object.entries(report.tcp_states);
+    const total = states.reduce((sum, [, count]) => sum + count, 0);
+    for (const [name, count] of states.sort((a,b) => b[1]-a[1])) {
+        lines.push(`${name.padEnd(16)} ${String(count).padStart(7)}  ${"#".repeat(Math.round(30 * count / Math.max(1,total)))}`);
+    }
+    lines.push("", "COUNTER RATES / SECOND");
+    for (const [name, value] of Object.entries(report.sampling.rates_per_second)) lines.push(`${name.padEnd(32)} ${value.toFixed(3)}`);
+    if (!Object.keys(report.sampling.rates_per_second).length) lines.push("Awaiting comparable sample");
+    for (const alert of report.alerts) lines.push(`ALERT: ${alert.metric}: ${alert.value} > ${alert.threshold}`);
+    for (const note of report.notes) lines.push(`NOTE: ${note}`);
+    lines.push("", `Interval ${config.interval}s | Ctrl+C to exit`);
+    return (process.stdout.isTTY ? "\x1b[2J\x1b[H" : "") + lines.join("\n") + "\n";
+}
+
+function runSelfTest() {
+    const assert = require("node:assert/strict");
+    assert.equal(exactCounter("9007199254740993"), "9007199254740993");
+    assert.equal(exactCounter("42"), 42);
+    const config = new ToolConfig();
+    const report = new SocketStatsReport(Metadata.create("fixture"));
+    const inspector = new AdvancedSocketInspector(config, new Logger("ERROR"));
+    inspector.parseUnixTable("header\nabcdef: 00000002 00000000 00000000 0001 01 123", report);
+    assert.equal(report.auxiliary.unix_entries, 1);
+    inspector.parseMib("Tcp: InSegs\nTcp: 9007199254740993", report);
+    assert.equal(report.counters.Tcp.InSegs, "9007199254740993");
+    assert.throws(() => readBounded(__filename, 1));
+    process.stdout.write("Self-test: 5 checks passed\n");
 }
 
 if (require.main === module) {
